@@ -1,0 +1,30 @@
+# ── Notebooks & Reference Docs ──
+*.ipynb
+README.md
+README_BirdCLEF2026_Solution.md
+psBiref.readme.md
+
+# ── Extracted / helper scripts ──
+extracted_notebook_code.py
+extract_code.py
+inspect_defs.py
+inspect_notebook.py
+outline_extracted.py
+search_defs.py
+
+# ── Python ──
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+build/
+
+# ── Virtual environment ──
+.venv/
+
+
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
