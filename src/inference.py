@@ -28,6 +28,23 @@ from src.post_process import (
 
 FNAME_RE = re.compile(r"BC2026_(?:Train|Test)_(\d+)_(S\d+)_(\d{8})_(\d{6})\.ogg")
 
+def segment_start_to_seconds(value):
+    """Parse competition segment starts whether stored as seconds or timedeltas."""
+    if pd.isna(value):
+        return -1
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return int(float(value))
+    text = str(value).strip()
+    if not text:
+        return -1
+    try:
+        return int(float(text))
+    except ValueError:
+        pass
+    td = pd.to_timedelta(text, errors="coerce")
+    return int(td.total_seconds()) if pd.notna(td) else -1
+
+
 def parse_soundscape_filename(name):
     """Parses soundscape filename to extract metadata (site, hour, date, month)."""
     m = FNAME_RE.match(name)
@@ -383,7 +400,7 @@ def run_inference():
     if not perch_onnx_path.exists():
         perch_onnx_path = CFG["perch_onnx_path"]
     if not perch_onnx_path.exists():
-        print(f"Warning: Perch ONNX not found at {perch_onnx_path}. Skipping Perch extraction.")
+        raise FileNotFoundError(f"Perch ONNX not found at {perch_onnx_path}; embeddings are required for inference")
 
     meta_test, scores_raw, emb_test = infer_perch_with_tta(
         test_paths, perch_onnx_path, proxy_map, mapped_mask, BC_INDICES, PRIMARY_LABELS
@@ -446,22 +463,22 @@ def run_inference():
         proto_model.load_state_dict(torch.load(str(proto_ckpt), map_location="cpu"))
         proto_model.eval()
 
-        p_proto_raw = run_sequence_tta(
+        p_proto_logits = run_sequence_tta(
             proto_model, emb_files, scores_files, site_t, hour_t
         ).reshape(n_files * N_WINDOWS, -1)
 
-        # MLP Probes
+        # MLP Probes operate on the logit-like sequence scores.
         mlp_path = out_dir / "mlp_probes.pkl"
         if mlp_path.exists():
             with open(mlp_path, "rb") as f:
                 mlp_data = pickle.load(f)
-            p_proto = apply_mlp_probes_vectorized(
-                emb_test, p_proto_raw, mlp_data["probe_models"],
+            p_proto_logits = apply_mlp_probes_vectorized(
+                emb_test, p_proto_logits, mlp_data["probe_models"],
                 mlp_data["scaler"], mlp_data["pca"],
                 alpha_blend=mlp_data.get("alpha_blend", 0.4), n_windows=N_WINDOWS
             )
-        else:
-            p_proto = p_proto_raw
+
+        p_proto = sigmoid_inf(p_proto_logits)
 
         # Residual Error Correction
         residual_path = out_dir / "residual_ssm_model.pt"
@@ -480,11 +497,11 @@ def run_inference():
             with torch.no_grad():
                 corr = residual_model(
                     torch.tensor(emb_files, dtype=torch.float32),
-                    torch.tensor(p_proto.reshape(n_files, N_WINDOWS, -1), dtype=torch.float32),
+                    torch.tensor(p_proto_logits.reshape(n_files, N_WINDOWS, -1), dtype=torch.float32),
                     site_ids=site_t,
                     hours=hour_t
                 ).flatten(0, 1).numpy()
-            p_proto = p_proto + corr
+            p_proto = np.clip(p_proto + corr, 0.0, 1.0)
     else:
         print("Warning: ProtoSSM checkpoint not found. Using Perch raw scores as proto fallback.")
         p_proto = sigmoid_inf(scores_raw)
@@ -493,7 +510,7 @@ def run_inference():
     try:
         sc_cache_meta = pd.read_csv(CFG["waveform_cache_dir"] / "soundscape_cache_meta.csv")
         sc_labels_raw = pd.read_csv(comp_dir / "train_soundscapes_labels.csv").drop_duplicates()
-        sc_labels_raw["start_sec"] = pd.to_timedelta(sc_labels_raw["start"]).dt.total_seconds().astype(int)
+        sc_labels_raw["start_sec"] = sc_labels_raw["start"].apply(segment_start_to_seconds).astype(int)
 
         Y_SC = np.zeros((len(sc_cache_meta), N_CLASSES), dtype=np.float32)
         for i, row in sc_cache_meta.iterrows():

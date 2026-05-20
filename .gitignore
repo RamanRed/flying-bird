@@ -19,7 +19,7 @@ __pycache__/
 *.egg-info/
 dist/
 build/
-
+*.onnx
 # ── Virtual environment ──
 .venv/
 
@@ -28,3 +28,7 @@ build/
 Thumbs.db
 .idea/
 .vscode/
+
+data/
+models/
+outputs/

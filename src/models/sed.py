@@ -82,8 +82,9 @@ class BirdSEDModel(nn.Module):
         if return_distill and hasattr(self, 'distill_head'):
             distill_emb = self.distill_head(h)
 
-        # Distillation guidance: SED head doesn't update the backbone when using distill guidance
-        h_cls = h.detach() if CFG["sed"]["use_perch_distill"] else h
+        # Classification loss should update the backbone; the distillation head is an
+        # auxiliary objective, not a replacement for species supervision.
+        h_cls = h
 
         h_cls = self.gem_freq(h_cls)            # (B, C, T)
         h_cls = h_cls.permute(0, 2, 1)          # (B, T, C)

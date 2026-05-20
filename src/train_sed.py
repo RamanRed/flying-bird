@@ -46,37 +46,54 @@ class PerchTeacher:
 
 # ── EVALUATION ───────────────────────────────────────────────────────────────
 
-def compute_macro_auc(y_true, y_pred, mask=None, class_mask=None):
+def segment_start_to_seconds(value):
+    """Parse competition segment starts whether stored as seconds or timedeltas."""
+    if pd.isna(value):
+        return -1
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return int(float(value))
+    text = str(value).strip()
+    if not text:
+        return -1
+    try:
+        return int(float(text))
+    except ValueError:
+        pass
+    td = pd.to_timedelta(text, errors="coerce")
+    return int(td.total_seconds()) if pd.notna(td) else -1
+
+
+def _safe_macro_auc(y_true, y_pred, class_indices=None):
     from sklearn.metrics import roc_auc_score
+    if y_true.shape[0] == 0:
+        return 0.5
+    if class_indices is not None:
+        if len(class_indices) == 0:
+            return 0.5
+        y_true = y_true[:, class_indices]
+        y_pred = y_pred[:, class_indices]
+    pos = y_true.sum(axis=0)
+    keep = (pos > 0) & (pos < y_true.shape[0])
+    if keep.sum() == 0:
+        return 0.5
+    return roc_auc_score(y_true[:, keep], y_pred[:, keep], average="macro")
+
+
+def compute_macro_auc(y_true, y_pred, mask=None, class_mask=None):
     if mask is not None:
         y_true, y_pred = y_true[mask], y_pred[mask]
-    keep = y_true.sum(axis=0) > 0
-    if class_mask is not None:
-        keep = keep & class_mask
-    if keep.sum() == 0:
-        return 0.5, 0.5
-    auc = roc_auc_score(y_true[:, keep], y_pred[:, keep], average="macro")
+    class_indices = np.where(class_mask)[0] if class_mask is not None else None
+    auc = _safe_macro_auc(y_true, y_pred, class_indices)
     return auc, auc
 
 
 def full_eval(y_true, y_score, non_s22_mask, taxon_masks):
-    from sklearn.metrics import roc_auc_score
-    keep = y_true.sum(axis=0) > 0
-    macro_all = roc_auc_score(y_true[:, keep], y_score[:, keep], average="macro") if keep.sum() > 0 else 0.5
-    keep_ns = y_true[non_s22_mask].sum(axis=0) > 0
-    ns22_macro = roc_auc_score(y_true[non_s22_mask][:, keep_ns], y_score[non_s22_mask][:, keep_ns], average="macro") if keep_ns.sum() > 0 else 0.5
-    res = {"macro_auc_all": macro_all, "non_s22_macro": ns22_macro}
+    macro_all = _safe_macro_auc(y_true, y_score)
+    ns_y = y_true[non_s22_mask] if len(non_s22_mask) else y_true[:0]
+    ns_s = y_score[non_s22_mask] if len(non_s22_mask) else y_score[:0]
+    res = {"macro_auc_all": macro_all, "non_s22_macro": _safe_macro_auc(ns_y, ns_s)}
     for name, tmask in taxon_masks.items():
-        if len(tmask) > 0:
-            tk = y_true[non_s22_mask][:, tmask].sum(axis=0) > 0
-            if tk.sum() > 0:
-                res[f"non_s22_{name}"] = roc_auc_score(
-                    y_true[non_s22_mask][:, tmask[tk]], y_score[non_s22_mask][:, tmask[tk]], average="macro"
-                )
-            else:
-                res[f"non_s22_{name}"] = 0.5
-        else:
-            res[f"non_s22_{name}"] = 0.5
+        res[f"non_s22_{name}"] = _safe_macro_auc(ns_y, ns_s, tmask)
     return res
 
 
@@ -179,7 +196,9 @@ def run_train_sed():
 
     # Build Y_SC from ground truth labels
     sc_labels_raw = pd.read_csv(comp_dir / "train_soundscapes_labels.csv").drop_duplicates()
-    sc_labels_raw["start_sec"] = pd.to_timedelta(sc_labels_raw["start"]).dt.total_seconds().astype(int)
+    sc_labels_raw["start_sec"] = sc_labels_raw["start"].apply(segment_start_to_seconds).astype(int)
+    supervised_sc_files = set(sc_labels_raw["filename"].astype(str).unique())
+    supervised_sc_mask = sc_cache_meta["filename"].astype(str).isin(supervised_sc_files).values
 
     Y_SC = np.zeros((len(sc_cache_meta), NUM_CLASSES), dtype=np.float32)
     for i, row in sc_cache_meta.iterrows():
@@ -194,8 +213,9 @@ def run_train_sed():
                     Y_SC[i, LABEL2IDX[lbl]] = 1.0
 
     labeled_sc_mask = Y_SC.sum(axis=1) > 0
-    print(f"Soundscape labels: {labeled_sc_mask.sum()}/{len(Y_SC)} labeled, "
-          f"{int(Y_SC.sum())} positives, {int((Y_SC.sum(axis=0) > 0).sum())} species")
+    print(f"Soundscape supervision: {int(supervised_sc_mask.sum())}/{len(Y_SC)} windows from labeled files, "
+          f"{int(labeled_sc_mask.sum())} positive windows, {int(Y_SC.sum())} positives, "
+          f"{int((Y_SC.sum(axis=0) > 0).sum())} species")
 
     non_s22_mask_sc = sc_cache_meta["site"].values != "S22"
 
@@ -318,9 +338,13 @@ def run_train_sed():
         print(f"{'='*60}")
 
         vm = sc_cache_meta["fold"].values == fold_k
-        Y_val = Y_SC[vm]
-        ns22_val = non_s22_mask_sc[vm]
-        val_sc_df = sc_cache_meta[vm].reset_index(drop=True)
+        val_mask = vm & supervised_sc_mask
+        Y_val = Y_SC[val_mask]
+        ns22_val = non_s22_mask_sc[val_mask]
+        val_sc_df = sc_cache_meta[val_mask].reset_index(drop=True)
+        if len(val_sc_df) == 0:
+            print("  Skipping fold: no supervised soundscape validation windows")
+            continue
 
         # Build training datasets
         fds = FocalDS(
@@ -330,8 +354,9 @@ def run_train_sed():
             sc_mixup_sources=sc_mixup_sources if CFG["sed"]["use_focal_sc_mixup"] else None,
             fold_k=fold_k, aug=True,
         )
-        sc_train_df = sc_cache_meta[~vm].reset_index(drop=True)
-        Y_tr = Y_SC[~vm]
+        train_sc_mask = (~vm) & supervised_sc_mask
+        sc_train_df = sc_cache_meta[train_sc_mask].reset_index(drop=True)
+        Y_tr = Y_SC[train_sc_mask]
         sds = ScDS(Y_tr, sc_train_df, waveform_cache_dir, aug=True)
 
         mds = ConcatDataset([fds, sds])
@@ -356,9 +381,12 @@ def run_train_sed():
         scaler = GradScaler()
         warmup_steps = nst * CFG["sed"]["warmup_epochs"]
         total_steps = nst * CFG["sed"]["epochs"]
-        warmup_sched = torch.optim.lr_scheduler.LinearLR(opt, start_factor=1/25, end_factor=1.0, total_iters=warmup_steps)
-        cosine_sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=total_steps - warmup_steps, eta_min=1e-6)
-        sch = torch.optim.lr_scheduler.SequentialLR(opt, schedulers=[warmup_sched, cosine_sched], milestones=[warmup_steps])
+        if warmup_steps > 0:
+            warmup_sched = torch.optim.lr_scheduler.LinearLR(opt, start_factor=1/25, end_factor=1.0, total_iters=warmup_steps)
+            cosine_sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, total_steps - warmup_steps), eta_min=1e-6)
+            sch = torch.optim.lr_scheduler.SequentialLR(opt, schedulers=[warmup_sched, cosine_sched], milestones=[warmup_steps])
+        else:
+            sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, total_steps), eta_min=1e-6)
 
         best_ns22, best_state = -1.0, None
         val_wavs = _load_val_waveforms(val_sc_df)
@@ -435,7 +463,7 @@ def run_train_sed():
         if best_state is not None:
             torch.save(best_state, out_dir / f"fold{fold_k}_best_ns22.pt")
             m.load_state_dict(best_state, strict=False)
-            oof_ns22[vm] = _predict_from_waveforms(m, mel_transform, val_wavs)["blend"]
+            oof_ns22[val_mask] = _predict_from_waveforms(m, mel_transform, val_wavs)["blend"]
 
             # ONNX Export
             m.eval()

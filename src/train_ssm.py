@@ -193,9 +193,9 @@ def train_light_proto_ssm(emb_full, scores_full, Y_full, meta_full, n_epochs=80,
             print(f"  Epoch {ep:02d} | loss={loss.item():.4f} (cls={cls_loss.item():.4f}, kd={kd_loss.item():.4f})")
             
     if ep >= swa_start:
-        # Update batch-norm statistics for SWA
-        torch.optim.swa_utils.update_bn(emb_t.unsqueeze(0), swa_model)
-        model = swa_model
+        # LightProtoSSM has no BatchNorm layers; copy averaged weights back into
+        # the base module so inference can load a plain LightProtoSSM state dict.
+        model.load_state_dict(swa_model.module.state_dict())
     else:
         model.load_state_dict(best_state)
         
@@ -303,42 +303,23 @@ def run_train_ssm():
     waveform_cache_dir = CFG["waveform_cache_dir"]
     comp_dir = CFG["comp_dir"]
     
-    if not (waveform_cache_dir / "soundscape_cache_meta.csv").exists():
-        print("Offline waveforms cache not found. Setting up dry-run training mockup.")
-        # Setup synthetic structures for pipeline validation
-        n_samples = 240 # 20 files * 12 windows
-        n_classes = CFG["num_classes"]
-        emb_full = np.random.randn(n_samples, 1536).astype(np.float32)
-        scores_full = np.random.randn(n_samples, n_classes).astype(np.float32)
-        Y_full = (np.random.rand(n_samples, n_classes) > 0.95).astype(np.float32)
-        
-        meta_full = pd.DataFrame({
-            "filename": np.repeat([f"test_file_{i}.ogg" for i in range(20)], 12),
-            "site": np.repeat(["COL" if i % 2 == 0 else "COR" for i in range(20)], 12),
-            "hour_utc": np.repeat([i % 24 for i in range(20)], 12)
-        })
-    else:
-        print("Loading cached soundscapes metadata and representations...")
-        # (This is where embeddings and scores computed during Stage 1 are loaded)
-        # For offline execution, we search for extracted features arrays:
-        try:
-            emb_full = np.load(out_dir / "cached_perch_embeddings.npy")
-            scores_full = np.load(out_dir / "cached_sed_scores.npy")
-            Y_full = np.load(out_dir / "cached_soundscapes_labels.npy")
-            meta_full = pd.read_csv(out_dir / "cached_soundscapes_metadata.csv")
-        except Exception:
-            print("Warning: Pre-extracted cache numpy arrays missing under checkpoints/.")
-            print("Falling back to running dynamic mockup validation loop.")
-            n_samples = 240
-            n_classes = CFG["num_classes"]
-            emb_full = np.random.randn(n_samples, 1536).astype(np.float32)
-            scores_full = np.random.randn(n_samples, n_classes).astype(np.float32)
-            Y_full = (np.random.rand(n_samples, n_classes) > 0.98).astype(np.float32)
-            meta_full = pd.DataFrame({
-                "filename": np.repeat([f"file_{i}.ogg" for i in range(20)], 12),
-                "site": np.repeat(["COL" if i % 2 == 0 else "COR" for i in range(20)], 12),
-                "hour_utc": np.repeat([i % 24 for i in range(20)], 12)
-            })
+    print("Loading cached soundscapes metadata and representations...")
+    required_feature_files = {
+        "cached_perch_embeddings.npy": out_dir / "cached_perch_embeddings.npy",
+        "cached_sed_scores.npy": out_dir / "cached_sed_scores.npy",
+        "cached_soundscapes_labels.npy": out_dir / "cached_soundscapes_labels.npy",
+        "cached_soundscapes_metadata.csv": out_dir / "cached_soundscapes_metadata.csv",
+    }
+    missing = [name for name, path in required_feature_files.items() if not path.exists()]
+    if missing:
+        raise FileNotFoundError(
+            "Stage 2 requires real cached features from Stage 1; missing: " + ", ".join(missing)
+        )
+
+    emb_full = np.load(required_feature_files["cached_perch_embeddings.npy"])
+    scores_full = np.load(required_feature_files["cached_sed_scores.npy"])
+    Y_full = np.load(required_feature_files["cached_soundscapes_labels.npy"])
+    meta_full = pd.read_csv(required_feature_files["cached_soundscapes_metadata.csv"])
 
     # Train and serialize ProtoSSM
     n_sites = CFG["proto_ssm"]["n_sites"]

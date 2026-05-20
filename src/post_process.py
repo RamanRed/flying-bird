@@ -52,10 +52,11 @@ def build_prior_tables(sc_df, Y_labels):
 
 
 def apply_prior(scores, sites, hours, tables, lambda_prior=0.4):
-    """Applies shrinking prior offset transformations (priors added in logit space)."""
+    """Apply site/hour priors to probability scores and return probabilities."""
     eps = 1e-4
     n = len(scores)
-    out = scores.copy()
+    scores = np.clip(scores, eps, 1.0 - eps)
+    out_logits = np.log(scores) - np.log1p(-scores)
     p = np.tile(tables["global_p"], (n, 1))
     
     for i, h in enumerate(hours):
@@ -84,8 +85,8 @@ def apply_prior(scores, sites, hours, tables, lambda_prior=0.4):
                 p[i] = w * tables["sh_p"][j] + (1 - w) * p[i]
                 
     p = np.clip(p, eps, 1 - eps)
-    out += lambda_prior * (np.log(p) - np.log1p(-p))
-    return out.astype(np.float32)
+    out_logits += lambda_prior * (np.log(p) - np.log1p(-p))
+    return (1.0 / (1.0 + np.exp(-np.clip(out_logits, -50, 50)))).astype(np.float32)
 
 
 # ── PROBABILITY SCALING & SMOOTHING ──────────────────────────────────────────

@@ -2,6 +2,23 @@ import os
 from pathlib import Path
 import numpy as np
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+def _path_from_env(name, default):
+    return Path(os.environ.get(name, default)).expanduser()
+
+def _first_existing(*paths):
+    for path in paths:
+        path = Path(path)
+        if path.exists():
+            return path
+    return Path(paths[0])
+
+LOCAL_COMP_DIR = _path_from_env("BIRDCLEF_COMP_DIR", PROJECT_ROOT / "data" / "birdclef-2026")
+LOCAL_CACHE_DIR = _path_from_env("BIRDCLEF_WAVEFORM_CACHE_DIR", PROJECT_ROOT / "data" / "waveform_cache")
+LOCAL_MODELS_DIR = _path_from_env("BIRDCLEF_MODELS_DIR", PROJECT_ROOT / "models")
+LOCAL_OUT_DIR = _path_from_env("BIRDCLEF_OUT_DIR", PROJECT_ROOT / "outputs")
+
 # ── CENTRAL CONFIGURATION ───────────────────────────────────────────────────
 
 CFG = {
@@ -14,16 +31,24 @@ CFG = {
     "train_duration": 5,   # seconds per training chunk
     "val_duration": 5,     # always 5s for competition evaluation
 
-    # ── Kaggle Paths ───────────────────────────────────────────────────────
-    "comp_dir": Path("/kaggle/input/competitions/birdclef-2026"),
-    "waveform_cache_dir": Path("/kaggle/input/datasets/tuckerarrants/birdclef-2026-waveform-cache/waveform_cache"),
-    "perch_onnx_path": Path("/kaggle/input/datasets/tuckerarrants/perch-v2-no-dft-onnx/perch_v2_no_dft.onnx"),
-    "perch_onnx_infer_path": Path("/kaggle/input/datasets/rishikeshjani/perch-onnx-for-birdclef-2026/perch_v2.onnx"),
+    # ── Data / Model Paths ─────────────────────────────────────────────────
+    # Local default layout:
+    #   data/birdclef-2026/{train_audio,train_soundscapes,test_soundscapes,*.csv}
+    #   data/waveform_cache/{audio_cache_meta.csv,soundscape_cache_meta.csv,...}
+    #   models/{perch_v2_no_dft.onnx,perch_v2.onnx,sed_fold*.onnx}
+    # Override with BIRDCLEF_COMP_DIR, BIRDCLEF_WAVEFORM_CACHE_DIR,
+    # BIRDCLEF_MODELS_DIR, or BIRDCLEF_OUT_DIR when your files live elsewhere.
+    "comp_dir": _first_existing(LOCAL_COMP_DIR, Path("/kaggle/input/competitions/birdclef-2026")),
+    "waveform_cache_dir": _first_existing(LOCAL_CACHE_DIR, Path("/kaggle/input/datasets/tuckerarrants/birdclef-2026-waveform-cache/waveform_cache")),
+    "perch_onnx_path": _first_existing(LOCAL_MODELS_DIR / "perch_v2_no_dft.onnx", Path("/kaggle/input/datasets/tuckerarrants/perch-v2-no-dft-onnx/perch_v2_no_dft.onnx")),
+    "perch_onnx_infer_path": _first_existing(LOCAL_MODELS_DIR / "perch_v2.onnx", Path("/kaggle/input/datasets/rishikeshjani/perch-onnx-for-birdclef-2026/perch_v2.onnx")),
     "sed_onnx_dir_candidates": [
+        str(LOCAL_MODELS_DIR),
+        str(LOCAL_OUT_DIR),
         "/kaggle/working",
         "/kaggle/input/datasets/tuckerarrants/bc2026-distilled-sed-public",
     ],
-    "out_dir": Path("/kaggle/working"),
+    "out_dir": LOCAL_OUT_DIR if not Path("/kaggle/working").exists() else Path("/kaggle/working"),
 
     # ── Mel Spectrogram ─────────────────────────────────────────────────────
     "n_fft": 2048,
